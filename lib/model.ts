@@ -47,20 +47,20 @@ export interface ModelParams {
   chain_cap: number;
 }
 
-export const MODEL_VERSION = 'empirical-v3';
+export const MODEL_VERSION = 'empirical-v4';
 
 export const DEFAULT_PARAMS: ModelParams = {
-  shrinkage_k: 4,
-  scale_damp: 0.35,
-  growth_weight: 0.45,
+  shrinkage_k: 5,
+  scale_damp: 1.0,
+  growth_weight: 0.20,
   growth_floor: -50,
   growth_cap: 100,
-  maturity_floor: 0.62,
-  maturity_range: 0.38,
+  maturity_floor: 0.85,
+  maturity_range: 0.15,
   maturity_days: 1095,
-  unknown_age_days: 270,
+  unknown_age_days: 365,
   chain_bonus: 0.025,
-  chain_cap: 6,
+  chain_cap: 4,
 };
 
 export interface LivePeerSample {
@@ -143,6 +143,7 @@ export interface LiveRow {
   ratio: number;
   change_7d: number | null;
   listed_at: string | null;
+  age_days: number | null;
 }
 
 export interface RadarData {
@@ -230,7 +231,7 @@ export function parseSnapshot(raw: string): Snapshot {
 }
 
 /** Derive empirical Bear/Base/Bull MCap/TVL multiples per category from live-token peers in the snapshot. */
-export function calibrateCategoryPeers(protocols: readonly SnapshotProtocol[], params: ModelParams): {
+export function calibrateCategoryPeers(protocols: readonly SnapshotProtocol[], params: ModelParams, asOf = ''): {
   globalMedian: number;
   globalP25: number;
   globalP75: number;
@@ -259,6 +260,7 @@ export function calibrateCategoryPeers(protocols: readonly SnapshotProtocol[], p
       ratio: roundTo(ratio, 3),
       change_7d: p.change_7d,
       listed_at: p.listed_at,
+      age_days: asOf ? ageDays(asOf, p.listed_at) : null,
     });
     if (ratio >= 0.002 && ratio <= 50) {
       globalRatios.push(ratio);
@@ -466,9 +468,18 @@ export function buildFarmPlan(p: SnapshotProtocol, age: number | null): FarmSumm
 }
 
 /** Fit OLS log10(mcap_usd) ~ alpha + beta * log10(tvl_usd) on live-token peers in the snapshot. */
-export function fitLiveScaleElasticity(liveRows: readonly LiveRow[]): { beta: number; r2: number; medianTvl: number } {
+export function fitLiveScaleElasticity(liveRows: readonly LiveRow[]): {
+  alpha: number;
+  beta: number;
+  r2: number;
+  medianTvl: number;
+  residP25: number;
+  residP75: number;
+  byCatRes: Record<string, number[]>;
+} {
   const xs: number[] = [];
   const ys: number[] = [];
+  const cats: string[] = [];
   const tvls: number[] = [];
   for (const p of liveRows) {
     if (p.tvl_usd <= 0 || p.mcap_usd <= 0) continue;
@@ -476,9 +487,10 @@ export function fitLiveScaleElasticity(liveRows: readonly LiveRow[]): { beta: nu
     if (ratio < 0.002 || ratio > 50) continue;
     xs.push(Math.log10(p.tvl_usd));
     ys.push(Math.log10(p.mcap_usd));
+    cats.push(p.category || 'Uncategorized');
     tvls.push(p.tvl_usd);
   }
-  if (xs.length < 5) return { beta: 1, r2: 0, medianTvl: 30_000_000 };
+  if (xs.length < 5) return { alpha: -0.65, beta: 1, r2: 0, medianTvl: 30_000_000, residP25: -0.45, residP75: 0.45, byCatRes: {} };
   const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
   const my = ys.reduce((a, b) => a + b, 0) / ys.length;
   let cov = 0;
@@ -492,20 +504,36 @@ export function fitLiveScaleElasticity(liveRows: readonly LiveRow[]): { beta: nu
     ssTot += dy * dy;
   }
   const beta = vx > 0 ? clamp(cov / vx, 0.35, 1.15) : 1;
+  const alpha = my - beta * mx;
   let ssRes = 0;
+  const allRes: number[] = [];
+  const byCatRes: Record<string, number[]> = {};
   for (let i = 0; i < xs.length; i++) {
-    const pred = my + beta * (xs[i]! - mx);
-    const err = ys[i]! - pred;
+    const err = ys[i]! - (alpha + beta * xs[i]!);
     ssRes += err * err;
+    allRes.push(err);
+    const c = cats[i]!;
+    if (!byCatRes[c]) byCatRes[c] = [];
+    byCatRes[c]!.push(err);
   }
+  allRes.sort((a, b) => a - b);
+  for (const c of Object.keys(byCatRes)) byCatRes[c]!.sort((a, b) => a - b);
   const r2 = ssTot > 0 ? clamp(1 - ssRes / ssTot, 0, 1) : 0;
   tvls.sort((a, b) => a - b);
-  return { beta: roundTo(beta, 4), r2: roundTo(r2, 3), medianTvl: Math.round(quantile(tvls, 0.5)) };
+  return {
+    alpha: roundTo(alpha, 5),
+    beta: roundTo(beta, 4),
+    r2: roundTo(r2, 3),
+    medianTvl: Math.round(quantile(tvls, 0.5)),
+    residP25: roundTo(quantile(allRes, 0.25), 4),
+    residP75: roundTo(quantile(allRes, 0.75), 4),
+    byCatRes,
+  };
 }
 
 export function buildRadar(snapshot: Snapshot, params: ModelParams = DEFAULT_PARAMS): { board: BoardRow[]; radar: RadarData } {
   const watchlistSet = new Set(snapshot.watchlist);
-  const peers = calibrateCategoryPeers(snapshot.protocols, params);
+  const peers = calibrateCategoryPeers(snapshot.protocols, params, snapshot.as_of);
   const scaleFit = fitLiveScaleElasticity(peers.liveRows);
 
   const candidates = snapshot.protocols.filter((p) => isPurePreToken(p, watchlistSet, snapshot.floor_usd));
@@ -521,17 +549,29 @@ export function buildRadar(snapshot: Snapshot, params: ModelParams = DEFAULT_PAR
       top_peers: [],
     };
     const age = ageDays(snapshot.as_of, p.listed_at);
-    const scaleMult = clamp((p.tvl_usd / Math.max(1, scaleFit.medianTvl)) ** ((scaleFit.beta - 1) * params.scale_damp), 0.55, 1.25);
+    const res = scaleFit.byCatRes[cat] ?? [];
+    const n = res.length;
+    const k = params.shrinkage_k;
+    const shift = n > 0 ? clamp(res.reduce((a, b) => a + b, 0) / (n + k), -0.55, 0.55) : 0;
+    const p25 = n > 0 ? (n * quantile(res, 0.25) + k * scaleFit.residP25) / (n + k) : scaleFit.residP25;
+    const p75 = n > 0 ? (n * quantile(res, 0.75) + k * scaleFit.residP75) / (n + k) : scaleFit.residP75;
+
+    const effBeta = 1 + (scaleFit.beta - 1) * params.scale_damp;
+    const effAlpha = scaleFit.alpha + (scaleFit.beta - effBeta) * Math.log10(Math.max(1, scaleFit.medianTvl));
+    const logBase = effAlpha + effBeta * Math.log10(Math.max(1, p.tvl_usd));
+    const catMult = 10 ** shift;
+    const scaleMult = (10 ** logBase) / Math.max(1, p.tvl_usd);
+
     const growthPct = clamp(p.change_7d ?? 0, params.growth_floor, params.growth_cap);
     const growthMult = 1 + (growthPct / 100) * params.growth_weight;
     const effAge = age ?? params.unknown_age_days;
-    const maturityMult = params.maturity_floor + (clamp(effAge, 0, params.maturity_days) / params.maturity_days) * params.maturity_range;
+    const maturityMult = params.maturity_floor + (clamp(effAge, 0, params.maturity_days) / params.maturity_days) * (1 - params.maturity_floor);
     const chainMult = 1 + Math.min(Math.max(p.chains.length - 1, 0), params.chain_cap) * params.chain_bonus;
 
-    const factor = scaleMult * growthMult * maturityMult * chainMult;
-    const implied = Math.max(1, Math.round(p.tvl_usd * stat.peer_mult * factor));
-    const bear = Math.max(1, Math.round(p.tvl_usd * stat.peer_bear * factor));
-    const bull = Math.max(implied, Math.round(p.tvl_usd * stat.peer_bull * factor));
+    const covFactor = growthMult * maturityMult * chainMult;
+    const implied = Math.max(1, Math.round((10 ** (logBase + shift)) * covFactor));
+    const bear = Math.max(1, Math.round((10 ** (logBase + Math.min(p25, shift - 0.20))) * covFactor));
+    const bull = Math.max(implied, Math.round((10 ** (logBase + Math.max(p75, shift + 0.20))) * covFactor));
 
     const riskFlags: string[] = [];
     if (p.change_7d === null) riskFlags.push('7d TVL change unreported');
@@ -570,8 +610,8 @@ export function buildRadar(snapshot: Snapshot, params: ModelParams = DEFAULT_PAR
       implied_value_usd: implied,
       bear_value_usd: bear,
       bull_value_usd: bull,
-      peer_mult: stat.peer_mult,
-      peer_count: stat.live_count,
+      peer_mult: roundTo(catMult, 3),
+      peer_count: n,
       scale_mult: roundTo(scaleMult, 4),
       growth_mult: roundTo(growthMult, 4),
       maturity_mult: roundTo(maturityMult, 4),
