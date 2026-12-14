@@ -35,6 +35,7 @@ export interface Snapshot {
 
 export interface ModelParams {
   shrinkage_k: number;
+  scale_damp: number;
   growth_weight: number;
   growth_floor: number;
   growth_cap: number;
@@ -46,10 +47,11 @@ export interface ModelParams {
   chain_cap: number;
 }
 
-export const MODEL_VERSION = 'empirical-v2';
+export const MODEL_VERSION = 'empirical-v3';
 
 export const DEFAULT_PARAMS: ModelParams = {
   shrinkage_k: 4,
+  scale_damp: 0.35,
   growth_weight: 0.45,
   growth_floor: -50,
   growth_cap: 100,
@@ -117,6 +119,7 @@ export interface BoardRow {
   bull_value_usd: number;
   peer_mult: number;
   peer_count: number;
+  scale_mult: number;
   growth_mult: number;
   maturity_mult: number;
   chain_mult: number;
@@ -152,6 +155,9 @@ export interface RadarData {
   global_live_p25: number;
   global_live_p75: number;
   global_live_count: number;
+  scale_beta: number;
+  scale_r2: number;
+  median_live_tvl: number;
   total_protocols: number;
   watchlist_size: number;
   board_size: number;
@@ -370,7 +376,7 @@ export function buildFarmPlan(p: SnapshotProtocol, age: number | null): FarmSumm
   const capital = p.tvl_usd >= 500_000_000 ? 1000 : p.tvl_usd >= 50_000_000 ? 500 : p.tvl_usd >= 15_000_000 ? 250 : 100;
   const holdWeeks = age === null ? 6 : age < 90 ? 8 : age < 365 ? 6 : 4;
   const cat = (p.category || 'DeFi').toLowerCase();
-  const txCount = 5;
+  const txCount = 7;
   const totalGas = roundTo(txGas * txCount, 2);
 
   let coreTitle = 'Open Core Protocol Position';
@@ -459,9 +465,48 @@ export function buildFarmPlan(p: SnapshotProtocol, age: number | null): FarmSumm
   };
 }
 
+/** Fit OLS log10(mcap_usd) ~ alpha + beta * log10(tvl_usd) on live-token peers in the snapshot. */
+export function fitLiveScaleElasticity(liveRows: readonly LiveRow[]): { beta: number; r2: number; medianTvl: number } {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const tvls: number[] = [];
+  for (const p of liveRows) {
+    if (p.tvl_usd <= 0 || p.mcap_usd <= 0) continue;
+    const ratio = p.mcap_usd / p.tvl_usd;
+    if (ratio < 0.002 || ratio > 50) continue;
+    xs.push(Math.log10(p.tvl_usd));
+    ys.push(Math.log10(p.mcap_usd));
+    tvls.push(p.tvl_usd);
+  }
+  if (xs.length < 5) return { beta: 1, r2: 0, medianTvl: 30_000_000 };
+  const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
+  const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+  let cov = 0;
+  let vx = 0;
+  let ssTot = 0;
+  for (let i = 0; i < xs.length; i++) {
+    const dx = xs[i]! - mx;
+    const dy = ys[i]! - my;
+    cov += dx * dy;
+    vx += dx * dx;
+    ssTot += dy * dy;
+  }
+  const beta = vx > 0 ? clamp(cov / vx, 0.35, 1.15) : 1;
+  let ssRes = 0;
+  for (let i = 0; i < xs.length; i++) {
+    const pred = my + beta * (xs[i]! - mx);
+    const err = ys[i]! - pred;
+    ssRes += err * err;
+  }
+  const r2 = ssTot > 0 ? clamp(1 - ssRes / ssTot, 0, 1) : 0;
+  tvls.sort((a, b) => a - b);
+  return { beta: roundTo(beta, 4), r2: roundTo(r2, 3), medianTvl: Math.round(quantile(tvls, 0.5)) };
+}
+
 export function buildRadar(snapshot: Snapshot, params: ModelParams = DEFAULT_PARAMS): { board: BoardRow[]; radar: RadarData } {
   const watchlistSet = new Set(snapshot.watchlist);
   const peers = calibrateCategoryPeers(snapshot.protocols, params);
+  const scaleFit = fitLiveScaleElasticity(peers.liveRows);
 
   const candidates = snapshot.protocols.filter((p) => isPurePreToken(p, watchlistSet, snapshot.floor_usd));
   const rawRows: BoardRow[] = candidates.map((p) => {
@@ -476,13 +521,14 @@ export function buildRadar(snapshot: Snapshot, params: ModelParams = DEFAULT_PAR
       top_peers: [],
     };
     const age = ageDays(snapshot.as_of, p.listed_at);
+    const scaleMult = clamp((p.tvl_usd / Math.max(1, scaleFit.medianTvl)) ** ((scaleFit.beta - 1) * params.scale_damp), 0.55, 1.25);
     const growthPct = clamp(p.change_7d ?? 0, params.growth_floor, params.growth_cap);
     const growthMult = 1 + (growthPct / 100) * params.growth_weight;
     const effAge = age ?? params.unknown_age_days;
     const maturityMult = params.maturity_floor + (clamp(effAge, 0, params.maturity_days) / params.maturity_days) * params.maturity_range;
     const chainMult = 1 + Math.min(Math.max(p.chains.length - 1, 0), params.chain_cap) * params.chain_bonus;
 
-    const factor = growthMult * maturityMult * chainMult;
+    const factor = scaleMult * growthMult * maturityMult * chainMult;
     const implied = Math.max(1, Math.round(p.tvl_usd * stat.peer_mult * factor));
     const bear = Math.max(1, Math.round(p.tvl_usd * stat.peer_bear * factor));
     const bull = Math.max(implied, Math.round(p.tvl_usd * stat.peer_bull * factor));
@@ -526,6 +572,7 @@ export function buildRadar(snapshot: Snapshot, params: ModelParams = DEFAULT_PAR
       bull_value_usd: bull,
       peer_mult: stat.peer_mult,
       peer_count: stat.live_count,
+      scale_mult: roundTo(scaleMult, 4),
       growth_mult: roundTo(growthMult, 4),
       maturity_mult: roundTo(maturityMult, 4),
       chain_mult: roundTo(chainMult, 4),
@@ -553,6 +600,9 @@ export function buildRadar(snapshot: Snapshot, params: ModelParams = DEFAULT_PAR
     global_live_p25: peers.globalP25,
     global_live_p75: peers.globalP75,
     global_live_count: peers.globalCount,
+    scale_beta: scaleFit.beta,
+    scale_r2: scaleFit.r2,
+    median_live_tvl: scaleFit.medianTvl,
     total_protocols: snapshot.protocols.length,
     watchlist_size: snapshot.watchlist.length,
     board_size: rawRows.length,
