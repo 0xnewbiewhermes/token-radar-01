@@ -1,0 +1,4 @@
+out/
+_tmp/
+*.log
+.DS_Store
