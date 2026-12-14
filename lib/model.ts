@@ -421,12 +421,22 @@ export function buildFarmPlan(p: SnapshotProtocol, age: number | null): FarmSumm
   const flowNote =
     p.change_7d !== null && p.change_7d <= -8
       ? `7d TVL fell ${p.change_7d.toFixed(1)}%, so cap size at <= $${Math.round(capital * 0.6)} and re-check TVL before adding.`
-      : `Current TVL is ${fmtUsdShort(p.tvl_usd)}; verify smart-contract audits and keep exposure <= 2% of total portfolio.`;
+      : age !== null && age < 90
+        ? `Young protocol (${age}d listed); verify independent audits and cap allocation at <= 1% of portfolio.`
+        : p.chains.length <= 1
+          ? `Single-chain exposure on ${chain} (TVL ${fmtUsdShort(p.tvl_usd)}); verify audits and cap allocation at <= 2% of portfolio.`
+          : `Multi-chain footprint (${p.chains.length} chains, TVL ${fmtUsdShort(p.tvl_usd)}); verify audits and keep exposure <= 2% of portfolio.`;
+
+  const maxChainGas = p.chains.length > 1 ? Math.max(...p.chains.map((c) => gasPerTx(c))) : txGas;
+  const altGas = roundTo(maxChainGas * txCount, 2);
+  const saveNote = altGas - totalGas >= 10
+    ? ` (saves ~${fmtGas(altGas - totalGas)} vs ${p.chains.find((c) => gasPerTx(c) === maxChainGas) ?? 'L1'})`
+    : '';
 
   const steps: FarmStepDetail[] = [
     {
-      title: 'Wallet Prep & Contract Check',
-      action: `Fund a dedicated wallet on ${chain} with $${capital} working capital plus ${fmtGas(Math.max(2, totalGas * 3))} native gas; verify ${p.name}'s official contracts and audit status before signing.`,
+      title: 'Venue Routing & Wallet Prep',
+      action: `Select ${chain}${saveNote}; fund a dedicated wallet with $${capital} working capital plus ${fmtGas(Math.max(2, totalGas * 3))} native gas and verify ${p.name}'s official contracts.`,
       cost: `Capital $${capital} + gas ~${fmtGas(txGas)}`,
       time: '10 min setup',
     },
@@ -443,14 +453,14 @@ export function buildFarmPlan(p: SnapshotProtocol, age: number | null): FarmSumm
       time: `5 min/wk for ${holdWeeks} weeks`,
     },
     {
-      title: 'Risk Guardrail & TVL Check',
-      action: `${flowNote} Revoke unlimited token approvals after setup and record deposit tx hashes for snapshot tracking.`,
+      title: 'Risk Guardrail & Approval Hygiene',
+      action: `${flowNote} Revoke unlimited ERC-20 approvals after setup and archive deposit tx hashes for snapshot verification.`,
       cost: `Gas ~${fmtGas(txGas)} for revoke`,
       time: '5 min/wk review',
     },
     {
       title: 'Exit & Snapshot Discipline',
-      action: `Before withdrawing from ${p.name} on ${chain}, check redemption cooldowns and exit only after completing the ${holdWeeks}-week window or an official token announcement.`,
+      action: `After the ${holdWeeks}-week window (${roundTo((35 + holdWeeks * 10) / 60, 1)}h total time, ~${fmtGas(totalGas)} 7-tx gas), check ${p.name}'s redemption queue on ${chain} before withdrawing.`,
       cost: `Exit gas ~${fmtGas(txGas)}`,
       time: `10 min exit (week ${holdWeeks})`,
     },
